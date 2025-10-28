@@ -1,0 +1,322 @@
+# frauddet/cli.py
+import argparse
+import os
+import numpy as np
+import pandas as pd
+
+from .core import (
+    seed_everything,
+    load_data,
+    subsample_df,
+    train_test_split_time,
+    scale_fit_transform,
+    run_pca_train_only,
+    scores_to_binary,
+    evaluate,
+    print_eval,
+)
+from .models import (
+    kmeans_train,
+    kmeans_scores_test,
+    dbscan_train,
+    dbscan_predict_test,
+    isolation_forest_train,
+    ocsvm_train,
+    random_forest_train,
+    elbow_and_silhouette,
+)
+from .plots import plot_eda, scatter_pca, scatter_pca_pred, plot_elbow_silhouette
+
+
+def run(args: argparse.Namespace) -> None:
+    seed_everything(42)
+
+    print(f"\n{'='*70}")
+    print("FRAUD DETECTION - UNSUPERVISED MACHINE LEARNING")
+    print(f"{'='*70}\n")
+
+    print("Loading data...")
+    df = load_data(args.csv)
+    total_transactions = len(df)
+    total_frauds = df['Class'].sum()
+    fraud_rate = df['Class'].mean()
+    print(f"Dataset: {total_transactions:,} transactions")
+    print(f"Frauds: {total_frauds:,} ({fraud_rate:.4%})")
+    print(f"Normal: {total_transactions - total_frauds:,} ({1-fraud_rate:.4%})")
+
+    # Apply subsampling if specified
+    if args.subsample_normals > 0 or args.subsample_frac > 0:
+        print(f"\nSubsampling normal transactions...")
+        before = len(df)
+        df = subsample_df(
+            df,
+            normals_n=args.subsample_normals,
+            normals_frac=args.subsample_frac,
+        )
+        after = len(df)
+        print(f"Before: {before:,} transactions")
+        print(f"After: {after:,} transactions ({df['Class'].sum()} frauds kept)")
+        print(f"New fraud rate: {df['Class'].mean():.4%}")
+
+    # EDA plots
+    if args.make_plots:
+        print(f"\n{'='*70}")
+        print("Generating Exploratory Data Analysis plots...")
+        print(f"{'='*70}")
+        plot_eda(df, save_dir=args.save_plots)
+
+    # Chronological train/test split
+    print(f"\n{'='*70}")
+    print("Creating chronological train/test split...")
+    print(f"{'='*70}")
+    train_df, test_df = train_test_split_time(df, test_size=args.test_size)
+    print(f"Train set: {len(train_df):,} samples")
+    print(f"  Frauds: {train_df['Class'].sum():,} ({train_df['Class'].mean():.4%})")
+    print(f"Test set: {len(test_df):,} samples")
+    print(f"  Frauds: {test_df['Class'].sum():,} ({test_df['Class'].mean():.4%})")
+
+    # Scale features
+    print(f"\nScaling features (method: {args.scaler})...")
+    Xtr, Xte, ytr, yte = scale_fit_transform(
+        train_df, test_df, scaler_type=args.scaler, use_time_feature=args.use_time_feature
+    )
+    print(f"Feature dimensions: {Xtr.shape[1]} features")
+    print(f"  Time feature: {'Included' if args.use_time_feature else 'Excluded'}")
+
+    # PCA for visualization
+    if args.make_plots:
+        print(f"\n{'='*70}")
+        print("Generating PCA visualizations...")
+        print(f"{'='*70}")
+        Xtr_pca, Xte_pca, pca_model = run_pca_train_only(Xtr, Xte, n_components=2)
+        var_explained = pca_model.explained_variance_ratio_
+        print(f"PCA variance explained: PC1={var_explained[0]:.2%}, PC2={var_explained[1]:.2%}")
+        scatter_pca(Xtr_pca, ytr, "Train Set - True Labels (PCA)", save_dir=args.save_plots)
+        scatter_pca(Xte_pca, yte, "Test Set - True Labels (PCA)", save_dir=args.save_plots)
+    else:
+        Xtr_pca, Xte_pca, _ = run_pca_train_only(Xtr, Xte, n_components=2)
+
+    # Determine K for K-Means
+    print(f"\n{'='*70}")
+    print("Determining optimal K for K-Means...")
+    print(f"{'='*70}")
+
+    if args.elbow:
+        inertias, silhouettes = elbow_and_silhouette(
+            Xtr, k_min=args.kmin, k_max=args.kmax
+        )
+        if args.make_plots:
+            plot_elbow_silhouette(inertias, silhouettes, save_dir=args.save_plots)
+        valid_items = [(k, v) for k, v in silhouettes.items() if not np.isnan(v)]
+        k_best = max(valid_items, key=lambda x: x[1])[0] if valid_items else 2
+        print(f"\nOptimal K selected: {k_best} (highest silhouette score)")
+    elif args.k > 0:
+        k_best = args.k
+        print(f"Using user-specified K: {k_best}")
+    else:
+        k_best = 2
+        print(f"Using default K: {k_best}")
+
+    # Determine anomaly threshold
+    if args.top_rate < 0:
+        top_rate = float(np.clip(ytr.mean(), 1e-6, 0.5))
+        print(f"\nAnomaly rate auto-detected from training data: {top_rate:.4%}")
+    else:
+        top_rate = float(args.top_rate)
+        print(f"\nUsing specified anomaly rate: {top_rate:.4%}")
+
+    results = []
+
+    # K-MEANS
+    if not args.skip_kmeans:
+        print(f"\n{'='*70}")
+        print(f"TRAINING: K-Means Clustering (K={k_best})")
+        print(f"{'='*70}")
+        km = kmeans_train(Xtr, k=k_best)
+        print(f"Model trained successfully")
+        print(f"Computing anomaly scores on test set...")
+        km_scores = kmeans_scores_test(km, Xte)
+        km_pred = scores_to_binary(km_scores, top_rate=top_rate)
+        er_km = evaluate(yte, km_pred, f"K-Means (K={k_best})")
+        print_eval(er_km)
+        results.append(er_km)
+        if args.make_plots:
+            scatter_pca_pred(Xte_pca, km_pred, f"K-Means Predictions (K={k_best})",
+                             save_dir=args.save_plots)
+
+    # DBSCAN
+    if not args.skip_dbscan:
+        print(f"\n{'='*70}")
+        print(f"TRAINING: DBSCAN (eps={args.dbscan_eps}, min_samples={args.dbscan_min_samples})")
+        print(f"{'='*70}")
+        db, train_labels = dbscan_train(Xtr, eps=args.dbscan_eps,
+                                        min_samples=args.dbscan_min_samples)
+        n_outliers = (train_labels == -1).sum()
+        n_clusters = len(set(train_labels)) - (1 if -1 in train_labels else 0)
+        print(f"Training complete:")
+        print(f"  Clusters found: {n_clusters}")
+        print(f"  Outliers in training: {n_outliers:,}/{len(train_labels):,} ({n_outliers/len(train_labels):.2%})")
+
+        print(f"Computing predictions on test set...")
+        db_pred = dbscan_predict_test(Xtr, args.dbscan_eps, args.dbscan_min_samples,
+                                      Xte, batch_size=args.dbscan_batch_size)
+        er_db = evaluate(yte, db_pred, f"DBSCAN (eps={args.dbscan_eps}, min_samples={args.dbscan_min_samples})")
+        print_eval(er_db)
+        results.append(er_db)
+        if args.make_plots:
+            scatter_pca_pred(Xte_pca, db_pred, "DBSCAN Predictions",
+                             save_dir=args.save_plots)
+
+    # ISOLATION FOREST
+    if not args.skip_iforest:
+        print(f"\n{'='*70}")
+        print(f"TRAINING: Isolation Forest (contamination={top_rate:.4%})")
+        print(f"{'='*70}")
+        iso = isolation_forest_train(Xtr, contamination=top_rate, n_jobs=args.n_jobs)
+        print(f"Model trained with 200 trees")
+        print(f"Computing anomaly scores on test set...")
+        iso_scores = -iso.decision_function(Xte)
+        iso_pred = scores_to_binary(iso_scores, top_rate=top_rate)
+        er_iso = evaluate(yte, iso_pred, f"Isolation Forest")
+        print_eval(er_iso)
+        results.append(er_iso)
+        if args.make_plots:
+            scatter_pca_pred(Xte_pca, iso_pred, "Isolation Forest Predictions",
+                             save_dir=args.save_plots)
+
+    # ONE-CLASS SVM
+    if not args.skip_ocsvm:
+        print(f"\n{'='*70}")
+        print(f"TRAINING: One-Class SVM (nu={top_rate:.4%})")
+        print(f"{'='*70}")
+        svm = ocsvm_train(Xtr, nu=top_rate)
+        print(f"Model trained successfully")
+        print(f"Computing anomaly scores on test set...")
+        svm_scores = -svm.decision_function(Xte)
+        svm_pred = scores_to_binary(svm_scores, top_rate=top_rate)
+        er_svm = evaluate(yte, svm_pred, f"One-Class SVM")
+        print_eval(er_svm)
+        results.append(er_svm)
+        if args.make_plots:
+            scatter_pca_pred(Xte_pca, svm_pred, "One-Class SVM Predictions",
+                             save_dir=args.save_plots)
+
+    # RANDOM FOREST (SUPERVISED)
+    if not args.skip_rf:
+        print(f"\n{'='*70}")
+        print(
+            f"TRAINING: Random Forest (n_estimators={args.rf_n_estimators}, "
+            f"class_weight={args.rf_class_weight})"
+        )
+        print(f"{'='*70}")
+        max_depth = None if args.rf_max_depth <= 0 else args.rf_max_depth
+        rf = random_forest_train(
+            Xtr, ytr,
+            n_estimators=args.rf_n_estimators,
+            max_depth=max_depth,
+            class_weight=(None if args.rf_class_weight == 'none' else args.rf_class_weight),
+            n_jobs=args.n_jobs,
+        )
+        print("Model trained successfully")
+        print("Computing probabilities on test set...")
+        rf_scores = rf.predict_proba(Xte)[:, 1]
+        rf_pred = scores_to_binary(rf_scores, top_rate=top_rate)
+        er_rf = evaluate(yte, rf_pred, "Random Forest (supervised)")
+        print_eval(er_rf)
+        results.append(er_rf)
+        if args.make_plots:
+            scatter_pca_pred(Xte_pca, rf_pred, "Random Forest Predictions",
+                             save_dir=args.save_plots)
+
+    # Summary
+    if results:
+        print(f"\n{'='*70}")
+        print("FINAL RESULTS SUMMARY - ALL MODELS")
+        print(f"{'='*70}\n")
+
+        rows = []
+        for er in results:
+            rows.append({
+                "Model": er.name,
+                "Precision": f"{er.precision:.4f}",
+                "Recall": f"{er.recall:.4f}",
+                "F1-Score": f"{er.f1:.4f}",
+                "TP": int(er.cm[1, 1]),
+                "FP": int(er.cm[0, 1]),
+                "FN": int(er.cm[1, 0]),
+                "TN": int(er.cm[0, 0]),
+            })
+
+        res_df = pd.DataFrame(rows)
+        res_df['F1_numeric'] = res_df['F1-Score'].astype(float)
+        res_df = res_df.sort_values("F1_numeric", ascending=False).drop(columns=['F1_numeric'])
+
+        print(res_df.to_string(index=False))
+        print(f"\n{'='*70}")
+
+        best_model = res_df.iloc[0]['Model']
+        best_f1 = res_df.iloc[0]['F1-Score']
+        print(f"Best performing model: {best_model} (F1={best_f1})")
+
+        if args.save_summary:
+            os.makedirs(os.path.dirname(args.save_summary) or ".", exist_ok=True)
+            res_df.to_csv(args.save_summary, index=False)
+            print(f"Results saved to: {args.save_summary}")
+
+    print(f"\n{'='*70}")
+    print("ANALYSIS COMPLETE")
+    print(f"{'='*70}\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Fraud Detection using Unsupervised Machine Learning (Optimized for 16GB RAM)",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    parser.add_argument("--csv", type=str, required=True, help="Path to creditcard.csv")
+    parser.add_argument("--test_size", type=float, default=0.30, help="Fraction of data for test set")
+    parser.add_argument("--subsample_normals", type=int, default=20000,
+                        help="Max normal transactions for training (keeps all frauds)")
+    parser.add_argument("--subsample_frac", type=float, default=0.0,
+                        help="Fraction of normals to keep (overrides subsample_normals if >0)")
+    parser.add_argument("--use_time_feature", action="store_true", default=True,
+                        help="Include Time as a feature")
+    parser.add_argument("--scaler", type=str, default="standard", choices=["standard", "minmax"],
+                        help="Feature scaling method")
+    parser.add_argument("--k", type=int, default=0, help="K for K-Means (0=auto via elbow method)")
+    parser.add_argument("--elbow", action="store_true", default=True,
+                        help="Run elbow analysis to find optimal K")
+    parser.add_argument("--kmin", type=int, default=2, help="Minimum K for elbow analysis")
+    parser.add_argument("--kmax", type=int, default=10, help="Maximum K for elbow analysis")
+    parser.add_argument("--top_rate", type=float, default=-1.0,
+                        help="Anomaly rate (-1=auto-detect from training data)")
+    parser.add_argument("--dbscan_eps", type=float, default=3.5, help="DBSCAN epsilon parameter")
+    parser.add_argument("--dbscan_min_samples", type=int, default=60, help="DBSCAN min_samples parameter")
+    parser.add_argument("--dbscan_batch_size", type=int, default=10000, help="Batch size for DBSCAN test prediction")
+    parser.add_argument("--n_jobs", type=int, default=-1, help="Number of CPU cores for Isolation Forest (-1=all)")
+
+    parser.add_argument("--skip_kmeans", action="store_true", default=False, help="Skip K-Means algorithm")
+    parser.add_argument("--skip_dbscan", action="store_true", default=False, help="Skip DBSCAN algorithm")
+    parser.add_argument("--skip_iforest", action="store_true", default=False, help="Skip Isolation Forest algorithm")
+    parser.add_argument("--skip_ocsvm", action="store_true", default=False, help="Skip One-Class SVM algorithm")
+
+    parser.add_argument("--make_plots", action="store_true", default=True, help="Generate visualization plots")
+    parser.add_argument("--save_plots", type=str, default="plots", help="Directory to save plots")
+    parser.add_argument("--save_summary", type=str, default="results.csv", help="Path to save results CSV")
+
+    parser.add_argument("--skip_rf", action="store_true", default=False,
+                        help="Skip Random Forest classifier (supervised)")
+    parser.add_argument("--rf_n_estimators", type=int, default=500, help="Number of trees for Random Forest")
+    parser.add_argument("--rf_max_depth", type=int, default=0, help="Max depth for Random Forest (<=0 means unlimited)")
+    parser.add_argument("--rf_class_weight", type=str, default="balanced_subsample",
+                        choices=["none", "balanced", "balanced_subsample"],
+                        help="Class weighting strategy for Random Forest")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    run(args)
