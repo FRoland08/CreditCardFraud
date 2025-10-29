@@ -18,6 +18,8 @@ env/
 venv/
 env/
 
+plots/
+
 
 # --- Environment & local config ---
 .env

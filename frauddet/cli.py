@@ -3,6 +3,12 @@ import argparse
 import os
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
+import shap
+import warnings
+from sklearn.manifold import TSNE
+
+warnings.filterwarnings("ignore", category=FutureWarning, module="shap")
 
 from .core import (
     seed_everything,
@@ -93,6 +99,8 @@ def run(args: argparse.Namespace) -> None:
         print(f"PCA variance explained: PC1={var_explained[0]:.2%}, PC2={var_explained[1]:.2%}")
         scatter_pca(Xtr_pca, ytr, "Train Set - True Labels (PCA)", save_dir=args.save_plots)
         scatter_pca(Xte_pca, yte, "Test Set - True Labels (PCA)", save_dir=args.save_plots)
+        Xte_tsne = TSNE(n_components=2, random_state=42).fit_transform(Xte)
+        scatter_pca(Xte_tsne, yte, "t-SNE True Labels", save_dir=args.save_plots)
     else:
         Xtr_pca, Xte_pca, _ = run_pca_train_only(Xtr, Xte, n_components=2)
 
@@ -228,6 +236,16 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, rf_pred, "Random Forest Predictions",
                              save_dir=args.save_plots)
 
+    explainer = shap.TreeExplainer(rf)
+    sample = Xte[:500]
+    shap_values = explainer.shap_values(sample)
+
+    rng = np.random.default_rng(42)
+    shap.summary_plot(shap_values, sample, show=False, rng=rng)
+
+    plt.savefig(os.path.join(args.save_plots, "rf_shap_summary.png"), bbox_inches="tight")
+    plt.close()
+
     # Summary
     if results:
         print(f"\n{'='*70}")
@@ -262,6 +280,16 @@ def run(args: argparse.Namespace) -> None:
             os.makedirs(os.path.dirname(args.save_summary) or ".", exist_ok=True)
             res_df.to_csv(args.save_summary, index=False)
             print(f"Results saved to: {args.save_summary}")
+
+    plt.figure(figsize=(8,5))
+    plt.bar(res_df["Model"], res_df["F1-Score"].astype(float), color="skyblue")
+    plt.xticks(rotation=30, ha="right")
+    plt.title("Model F1-Score Comparison", fontsize=14, fontweight="bold")
+    plt.ylabel("F1-Score")
+    plt.tight_layout()
+    plt.savefig(os.path.join(args.save_plots, "model_comparison.png"))
+    print("Saved model comparison plot.")
+    plt.close()
 
     print(f"\n{'='*70}")
     print("ANALYSIS COMPLETE")
