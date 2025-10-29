@@ -38,6 +38,8 @@ wheels/
 *.egg
 MANIFEST
 
+cuda_13.0.2_580.95.05_linux.run
+
 # --- Testing / coverage ---
 .pytest_cache/
 .tox/

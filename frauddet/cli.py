@@ -209,6 +209,59 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, svm_pred, "One-Class SVM Predictions",
                              save_dir=args.save_plots)
 
+
+        # AUTOENCODER
+    if not getattr(args, "skip_autoencoder", False):
+        print(f"\n{'='*70}")
+        print("TRAINING: Autoencoder (unsupervised neural network)")
+        print(f"{'='*70}")
+
+        from .autoencoder import autoencoder_train, autoencoder_scores
+
+        # Train the autoencoder (returns both model and history)
+        ae, history = autoencoder_train(
+            Xtr,
+            encoding_dim=args.ae_encoding_dim,
+            epochs=args.ae_epochs
+        )
+
+        print("Computing reconstruction errors on test set...")
+        ae_scores = autoencoder_scores(ae, Xte)
+        ae_pred = scores_to_binary(ae_scores, top_rate=top_rate)
+        er_ae = evaluate(yte, ae_pred, "Autoencoder (unsupervised)")
+        print_eval(er_ae)
+        results.append(er_ae)
+
+        # Optional plots
+        if args.make_plots:
+            # PCA scatter of predictions
+            scatter_pca_pred(Xte_pca, ae_pred, "Autoencoder Predictions", save_dir=args.save_plots)
+
+            # Reconstruction error histogram
+            plt.figure(figsize=(8,5))
+            plt.hist(ae_scores, bins=50, color="purple", edgecolor="black")
+            plt.title("Autoencoder Reconstruction Error Distribution", fontsize=14, fontweight="bold")
+            plt.xlabel("Reconstruction Error", fontsize=12)
+            plt.ylabel("Frequency", fontsize=12)
+            plt.grid(True, alpha=0.3, axis="y")
+            plt.tight_layout()
+            plt.savefig(os.path.join(args.save_plots, "autoencoder_error_hist.png"), bbox_inches="tight")
+            plt.close()
+
+            # Training loss curve
+            if history is not None and "loss" in history.history:
+                plt.figure(figsize=(8,5))
+                plt.plot(history.history["loss"], color="teal", linewidth=2)
+                plt.title("Autoencoder Training Loss", fontsize=14, fontweight="bold")
+                plt.xlabel("Epoch", fontsize=12)
+                plt.ylabel("MSE Loss", fontsize=12)
+                plt.grid(True, alpha=0.3)
+                plt.tight_layout()
+                plt.savefig(os.path.join(args.save_plots, "autoencoder_loss_curve.png"), bbox_inches="tight")
+                plt.close()
+
+
+
     # RANDOM FOREST (SUPERVISED)
     if not args.skip_rf:
         print(f"\n{'='*70}")
@@ -340,6 +393,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rf_class_weight", type=str, default="balanced_subsample",
                         choices=["none", "balanced", "balanced_subsample"],
                         help="Class weighting strategy for Random Forest")
+    
+    parser.add_argument("--skip_autoencoder", action="store_true", default=False, help="Skip Autoencoder model")
+    parser.add_argument("--ae_epochs", type=int, default=20, help="Training epochs for Autoencoder")
+    parser.add_argument("--ae_encoding_dim", type=int, default=16, help="Latent dimension for Autoencoder")
 
     return parser
 
