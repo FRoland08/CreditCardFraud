@@ -1,4 +1,8 @@
 # frauddet/models.py
+# What’s in here:
+# - wrappers around the clustering/anomaly models
+# - helpers to pick K for K-Means without guesswork using silhouette score (CLI decides printing).
+
 from typing import Dict, Tuple, Optional
 
 import numpy as np
@@ -10,33 +14,29 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.svm import OneClassSVM
 
 
-# -------------------------
-# K-Means
-# -------------------------
+# ───────── K-Means ─────────
 def kmeans_train(X_train: np.ndarray, k: int = 2) -> KMeans:
-    """Train K-Means model."""
+    # Basic K-Means with stable init
     km = KMeans(n_clusters=k, n_init=10, random_state=42)
     km.fit(X_train)
     return km
 
 
 def kmeans_scores_test(model: KMeans, X_test: np.ndarray) -> np.ndarray:
-    """Compute anomaly scores as distance to nearest cluster center."""
+    # “How far am I from my closest center?”  farther = sus
     labels = model.predict(X_test)
     centers = model.cluster_centers_
     dists = np.linalg.norm(X_test - centers[labels], axis=1)
     return dists
 
 
-# -------------------------
-# DBSCAN
-# -------------------------
+# ───────── DBSCAN ─────────
 def dbscan_train(
     X_train: np.ndarray,
     eps: float = 3.5,
     min_samples: int = 60,
 ) -> Tuple[DBSCAN, np.ndarray]:
-    """Train DBSCAN and return fitted model and training labels."""
+    # Learn dense regions; points not in any dense region get label -1
     db = DBSCAN(eps=eps, min_samples=min_samples)
     labels_train = db.fit_predict(X_train)
     return db, labels_train
@@ -49,10 +49,8 @@ def dbscan_predict_test(
     X_test: np.ndarray,
     batch_size: int = 10000,
 ) -> np.ndarray:
-    """
-    Predict anomalies on test set using a nearest-neighbors within radius approach,
-    mirroring DBSCAN's notion of core/neighbor density.
-    """
+    # Quick test-time rule
+    # count how many train points fall within eps; too few = outlier
     nn = NearestNeighbors(radius=eps, algorithm="auto").fit(X_train)
     n_test = len(X_test)
     predictions = np.zeros(n_test, dtype=int)
@@ -69,13 +67,11 @@ def dbscan_predict_test(
     return predictions
 
 
-# -------------------------
-# Isolation Forest & OCSVM
-# -------------------------
+# ───────── Isolation Forest & One-Class SVM ─────────
 def isolation_forest_train(
     X_train: np.ndarray, contamination: float = 0.002, n_jobs: int = -1
 ) -> IsolationForest:
-    """Train Isolation Forest model."""
+    # Random splits isolate odd points faster; set contamination so scores align
     iso = IsolationForest(
         n_estimators=200,
         contamination=contamination,
@@ -87,15 +83,13 @@ def isolation_forest_train(
 
 
 def ocsvm_train(X_train: np.ndarray, nu: float = 0.002) -> OneClassSVM:
-    """Train One-Class SVM model."""
+    # Fit a tight boundary around “normal” stuff outside is sus
     svm = OneClassSVM(nu=nu, kernel="rbf", gamma="scale")
     svm.fit(X_train)
     return svm
 
 
-# -------------------------
-# Supervised Random Forest
-# -------------------------
+# ───────── Supervised Random Forest ─────────
 def random_forest_train(
     X_train: np.ndarray,
     y_train: np.ndarray,
@@ -104,7 +98,7 @@ def random_forest_train(
     class_weight: Optional[str] = "balanced_subsample",
     n_jobs: int = -1,
 ) -> RandomForestClassifier:
-    """Train a supervised Random Forest classifier."""
+    # class_weight is supposed to help with rare frauds
     cw = None if (class_weight is None or str(class_weight).lower() == "none") else class_weight
     rf = RandomForestClassifier(
         n_estimators=n_estimators,
@@ -117,9 +111,7 @@ def random_forest_train(
     return rf
 
 
-# -------------------------
-# Elbow & Silhouette for KMeans
-# -------------------------
+# ───────── Elbow & Silhouette for K-Means ─────────
 def elbow_and_silhouette(
     X: np.ndarray,
     k_min: int = 2,
@@ -128,7 +120,7 @@ def elbow_and_silhouette(
     sil_on_pca: bool = True,
     sil_pca_components: int = 10,
 ) -> Tuple[Dict[int, float], Dict[int, float]]:
-    """Run elbow and silhouette analysis for K-Means."""
+    # Try a range of K; inertia is the elbow curve, silhouette says how clean the clusters are
     X_for_sil = X
     if sil_on_pca:
         _pca = PCA(n_components=sil_pca_components)
@@ -137,13 +129,12 @@ def elbow_and_silhouette(
     inertias: Dict[int, float] = {}
     silhouettes: Dict[int, float] = {}
 
-    print(f"Running K-Means elbow analysis (K={k_min} to {k_max})...")
-
     for k in range(k_min, k_max + 1):
         km = KMeans(n_clusters=k, n_init=10, max_iter=300, random_state=42)
         labels = km.fit_predict(X)
         inertias[k] = float(km.inertia_)
 
+        # Silhouette might fail on degenerate cases, like if k=1, mark as NaN then
         try:
             s = silhouette_score(
                 X_for_sil,
@@ -154,7 +145,5 @@ def elbow_and_silhouette(
         except Exception:
             s = float("nan")
         silhouettes[k] = s
-
-        print(f"  K={k}: Inertia={inertias[k]:.2f}, Silhouette={s:.4f}")
 
     return inertias, silhouettes

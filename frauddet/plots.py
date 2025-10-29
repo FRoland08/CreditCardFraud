@@ -1,7 +1,11 @@
 # frauddet/plots.py
+# - Quick visuals
+# - Save everything with timestamped filenames so no overwrite
+# - Central place for ALL plotting
+
 import os
 import time
-from typing import Dict, Optional
+from typing import Dict, Optional, Iterable
 
 import numpy as np
 import pandas as pd
@@ -9,7 +13,7 @@ import matplotlib.pyplot as plt
 
 
 def _save_plot(save_dir: str, fname_stub: str) -> None:
-    """Save plot to file and close."""
+    # Save the current figure with a timestamp; close so memory doesn’t blow up
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
@@ -20,9 +24,7 @@ def _save_plot(save_dir: str, fname_stub: str) -> None:
     plt.close()
 
 
-# -------------------------
-# PCA scatters
-# -------------------------
+# ───────── PCA scatters ─────────
 def scatter_pca(
     X_pca: np.ndarray,
     y: Optional[np.ndarray],
@@ -30,7 +32,7 @@ def scatter_pca(
     save_dir: str = "",
     plot_max: int = 20000,
 ) -> None:
-    """Create PCA scatter plot colored by true labels (if provided)."""
+    # PCA scatter; if labels exist, color fraud vs normal to make it readable
     idx = np.arange(len(X_pca))
     if len(idx) > plot_max:
         idx = np.random.RandomState(42).choice(idx, size=plot_max, replace=False)
@@ -66,7 +68,7 @@ def scatter_pca_pred(
     save_dir: str = "",
     plot_max: int = 20000,
 ) -> None:
-    """Create PCA scatter plot colored by predictions."""
+    # Same scatter but colored by model predictions to see where flags land
     idx = np.arange(len(X_pca))
     if len(idx) > plot_max:
         idx = np.random.RandomState(42).choice(idx, size=plot_max, replace=False)
@@ -92,15 +94,13 @@ def scatter_pca_pred(
     _save_plot(save_dir, title.lower().replace(" ", "_"))
 
 
-# -------------------------
-# Elbow/Silhouette and EDA
-# -------------------------
+# ───────── Elbow/Silhouette and EDA ─────────
 def plot_elbow_silhouette(
     inertias: Dict[int, float],
     silhouettes: Dict[int, float],
     save_dir: str = "",
 ) -> None:
-    """Plot elbow and silhouette curves for K-Means."""
+    # Two quick curves to pick K: elbow shows “diminishing returns”, silhouette shows how good clusters are
     ks = sorted(inertias.keys())
 
     plt.figure(figsize=(10, 5))
@@ -121,7 +121,7 @@ def plot_elbow_silhouette(
 
 
 def plot_eda(df: pd.DataFrame, save_dir: str = "") -> None:
-    """Generate exploratory data analysis plots."""
+    # Basic distributions to spot skew and odd spikes before modeling
     plt.figure(figsize=(10, 5))
     plt.hist(df["Amount"].values, bins=50, alpha=0.7, color="steelblue", edgecolor="black")
     plt.title("Transaction Amount Distribution", fontsize=14, fontweight="bold")
@@ -138,6 +138,7 @@ def plot_eda(df: pd.DataFrame, save_dir: str = "") -> None:
     plt.grid(True, alpha=0.3, axis="y")
     _save_plot(save_dir, "hist_time")
 
+    # Compare amounts by class
     fraud_df = df[df.Class == 1]
     normal_df = df[df.Class == 0]
 
@@ -153,6 +154,7 @@ def plot_eda(df: pd.DataFrame, save_dir: str = "") -> None:
     plt.grid(True, alpha=0.3, axis="y")
     _save_plot(save_dir, "hist_amount_by_class")
 
+    # Heatmap to catch correlated features
     cols = [f"V{i}" for i in range(1, 29)] + ["Amount"]
     C = df[cols].corr().values
     plt.figure(figsize=(12, 10))
@@ -161,3 +163,110 @@ def plot_eda(df: pd.DataFrame, save_dir: str = "") -> None:
     plt.title("Feature Correlation Heatmap", fontsize=14, fontweight="bold")
     plt.tight_layout()
     _save_plot(save_dir, "heatmap_correlation")
+
+
+# ───────── model-specific and generic helpers ─────────
+def plot_rf_shap_summary(
+    rf_model,
+    X: np.ndarray,
+    save_dir: str = "",
+    sample_size: int = 500,
+    random_state: int = 42,
+) -> None:
+    # Quick feature-importance picture for forests using SHAP.
+    # Samples a slice because unreadable otherwise when using a lot of data
+    try:
+        import shap  # lazy import :P
+        import warnings
+        warnings.filterwarnings("ignore", category=FutureWarning, module="shap")
+    except Exception as e:
+        print(f"SHAP not available: {e}")
+        return
+
+    n = len(X)
+    if n == 0:
+        print("SHAP skipped: empty input.")
+        return
+
+    rng = np.random.default_rng(random_state)
+    idx = rng.choice(n, size=min(sample_size, n), replace=False)
+    sample = X[idx]
+
+    explainer = shap.TreeExplainer(rf_model)
+    shap_values = explainer.shap_values(sample)
+
+    # Binary classification can return a list use class-1 if it does
+    try:
+        sv = shap_values[1] if isinstance(shap_values, (list, tuple)) else shap_values
+    except Exception:
+        sv = shap_values
+
+    shap.summary_plot(sv, sample, show=False)
+    _save_plot(save_dir, "rf_shap_summary")
+
+
+def plot_histogram(
+    values: np.ndarray,
+    title: str,
+    xlabel: str,
+    save_dir: str = "",
+    bins: int = 50,
+    fname_stub: Optional[str] = None,
+) -> None:
+    # helper for score distributions
+    plt.figure(figsize=(8, 5))
+    plt.hist(values, bins=bins, color="purple", edgecolor="black")
+    plt.title(title, fontsize=14, fontweight="bold")
+    plt.xlabel(xlabel, fontsize=12)
+    plt.ylabel("Frequency", fontsize=12)
+    plt.grid(True, alpha=0.3, axis="y")
+    _save_plot(save_dir, (fname_stub or title.lower().replace(" ", "_")))
+
+
+def plot_loss_curve(
+    history_values: Iterable[float],
+    title: str,
+    ylabel: str,
+    save_dir: str = "",
+    fname_stub: Optional[str] = None,
+) -> None:
+    # simple training curve from a sequence of numbers
+    if history_values is None:
+        print("Loss curve skipped: no history values.")
+        return
+    plt.figure(figsize=(8, 5))
+    plt.plot(history_values, linewidth=2)
+    plt.title(title, fontsize=14, fontweight="bold")
+    plt.xlabel("Epoch", fontsize=12)
+    plt.ylabel(ylabel, fontsize=12)
+    plt.grid(True, alpha=0.3)
+    _save_plot(save_dir, (fname_stub or title.lower().replace(" ", "_")))
+
+
+def plot_model_comparison(res_df: pd.DataFrame, save_dir: str = "") -> None:
+    # Bars to see model F1 scores next to each other
+    if res_df is None or res_df.empty:
+        print("Model comparison skipped: no results.")
+        return
+    plt.figure(figsize=(8, 5))
+    plt.bar(res_df["Model"], res_df["F1-Score"].astype(float), color="skyblue")
+    plt.xticks(rotation=30, ha="right")
+    plt.title("Model F1-Score Comparison", fontsize=14, fontweight="bold")
+    plt.ylabel("F1-Score")
+    plt.tight_layout()
+    _save_plot(save_dir, "model_comparison")
+
+
+def plot_history_key(
+    history: Optional[dict],
+    key: str,
+    title: str,
+    ylabel: str,
+    save_dir: str,
+    fname_stub: Optional[str] = None,
+) -> None:
+    # Pull a metric from a history dict and plot it if present
+    if not history or key not in history:
+        print(f"{key} not found in history; skipping.")
+        return
+    plot_loss_curve(history[key], title=title, ylabel=ylabel, save_dir=save_dir, fname_stub=fname_stub)

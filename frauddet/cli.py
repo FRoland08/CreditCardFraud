@@ -1,10 +1,16 @@
 # frauddet/cli.py
+# Whats in this script:
+# - Load/trim/scale the dataset
+# - Split by time so test data is “later” than train other wise it leaks future data back in time.
+# - Try all the models
+# - Turn scores into top-rate flags for comparison
+# - Make quick plots
+
 import argparse
 import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import shap
 import warnings
 from sklearn.manifold import TSNE
 
@@ -31,7 +37,17 @@ from .models import (
     random_forest_train,
     elbow_and_silhouette,
 )
-from .plots import plot_eda, scatter_pca, scatter_pca_pred, plot_elbow_silhouette
+from .plots import (
+    plot_eda,
+    scatter_pca,
+    scatter_pca_pred,
+    plot_elbow_silhouette,
+    plot_rf_shap_summary,
+    plot_histogram,
+    plot_loss_curve,
+    plot_model_comparison,
+    plot_history_key,
+)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -50,7 +66,7 @@ def run(args: argparse.Namespace) -> None:
     print(f"Frauds: {total_frauds:,} ({fraud_rate:.4%})")
     print(f"Normal: {total_transactions - total_frauds:,} ({1-fraud_rate:.4%})")
 
-    # Apply subsampling if specified
+    # Optional downsampling: I kept crashing my wsl so I added downsampling
     if args.subsample_normals > 0 or args.subsample_frac > 0:
         print(f"\nSubsampling normal transactions...")
         before = len(df)
@@ -64,14 +80,14 @@ def run(args: argparse.Namespace) -> None:
         print(f"After: {after:,} transactions ({df['Class'].sum()} frauds kept)")
         print(f"New fraud rate: {df['Class'].mean():.4%}")
 
-    # EDA plots
+    # Quick plot to see distributions, if I did it correctly
     if args.make_plots:
         print(f"\n{'='*70}")
         print("Generating Exploratory Data Analysis plots...")
         print(f"{'='*70}")
         plot_eda(df, save_dir=args.save_plots)
 
-    # Chronological train/test split
+    # Time-aware split because otherwise it leaks
     print(f"\n{'='*70}")
     print("Creating chronological train/test split...")
     print(f"{'='*70}")
@@ -81,7 +97,7 @@ def run(args: argparse.Namespace) -> None:
     print(f"Test set: {len(test_df):,} samples")
     print(f"  Frauds: {test_df['Class'].sum():,} ({test_df['Class'].mean():.4%})")
 
-    # Scale features
+    # Scale so each feature is "equal"
     print(f"\nScaling features (method: {args.scaler})...")
     Xtr, Xte, ytr, yte = scale_fit_transform(
         train_df, test_df, scaler_type=args.scaler, use_time_feature=args.use_time_feature
@@ -89,7 +105,7 @@ def run(args: argparse.Namespace) -> None:
     print(f"Feature dimensions: {Xtr.shape[1]} features")
     print(f"  Time feature: {'Included' if args.use_time_feature else 'Excluded'}")
 
-    # PCA for visualization
+    # 2D views (PCA/t-SNE) just to eyeball separation
     if args.make_plots:
         print(f"\n{'='*70}")
         print("Generating PCA visualizations...")
@@ -104,7 +120,7 @@ def run(args: argparse.Namespace) -> None:
     else:
         Xtr_pca, Xte_pca, _ = run_pca_train_only(Xtr, Xte, n_components=2)
 
-    # Determine K for K-Means
+    # Pick K for K-Means using scores "silhouette"
     print(f"\n{'='*70}")
     print("Determining optimal K for K-Means...")
     print(f"{'='*70}")
@@ -125,17 +141,19 @@ def run(args: argparse.Namespace) -> None:
         k_best = 2
         print(f"Using default K: {k_best}")
 
-    # Determine anomaly threshold
+    # Decide how many samples count as anomalies so all models use the same cutoff
     if args.top_rate < 0:
-        top_rate = float(np.clip(ytr.mean(), 1e-6, 0.5))
-        print(f"\nAnomaly rate auto-detected from training data: {top_rate:.4%}")
+        base_rate = float(ytr.mean())
+        top_rate = float(np.clip(base_rate, 1e-6, 0.5))
+        print(f"\nAnomaly rate auto-detected: {top_rate:.4%} (base fraud rate: {base_rate:.4%})")
     else:
         top_rate = float(args.top_rate)
         print(f"\nUsing specified anomaly rate: {top_rate:.4%}")
 
     results = []
+    rf = None  # a handle thats needed for random forest
 
-    # K-MEANS
+    # K-MEANS: distance to nearest center is sus score
     if not args.skip_kmeans:
         print(f"\n{'='*70}")
         print(f"TRAINING: K-Means Clustering (K={k_best})")
@@ -152,7 +170,7 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, km_pred, f"K-Means Predictions (K={k_best})",
                              save_dir=args.save_plots)
 
-    # DBSCAN
+    # DBSCAN: label dense regions as clusters, mark outliers as sus
     if not args.skip_dbscan:
         print(f"\n{'='*70}")
         print(f"TRAINING: DBSCAN (eps={args.dbscan_eps}, min_samples={args.dbscan_min_samples})")
@@ -175,7 +193,7 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, db_pred, "DBSCAN Predictions",
                              save_dir=args.save_plots)
 
-    # ISOLATION FOREST
+    # Isolation Forest: isolates anomalies using random splits
     if not args.skip_iforest:
         print(f"\n{'='*70}")
         print(f"TRAINING: Isolation Forest (contamination={top_rate:.4%})")
@@ -183,7 +201,7 @@ def run(args: argparse.Namespace) -> None:
         iso = isolation_forest_train(Xtr, contamination=top_rate, n_jobs=args.n_jobs)
         print(f"Model trained with 200 trees")
         print(f"Computing anomaly scores on test set...")
-        iso_scores = -iso.decision_function(Xte)
+        iso_scores = -iso.decision_function(Xte)  # flip so larger = more sus
         iso_pred = scores_to_binary(iso_scores, top_rate=top_rate)
         er_iso = evaluate(yte, iso_pred, f"Isolation Forest")
         print_eval(er_iso)
@@ -192,7 +210,7 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, iso_pred, "Isolation Forest Predictions",
                              save_dir=args.save_plots)
 
-    # ONE-CLASS SVM
+    # One-Class SVM: learn the normal boundary; points outside are sus
     if not args.skip_ocsvm:
         print(f"\n{'='*70}")
         print(f"TRAINING: One-Class SVM (nu={top_rate:.4%})")
@@ -200,7 +218,7 @@ def run(args: argparse.Namespace) -> None:
         svm = ocsvm_train(Xtr, nu=top_rate)
         print(f"Model trained successfully")
         print(f"Computing anomaly scores on test set...")
-        svm_scores = -svm.decision_function(Xte)
+        svm_scores = -svm.decision_function(Xte)  # flip so larger = more sus
         svm_pred = scores_to_binary(svm_scores, top_rate=top_rate)
         er_svm = evaluate(yte, svm_pred, f"One-Class SVM")
         print_eval(er_svm)
@@ -209,8 +227,7 @@ def run(args: argparse.Namespace) -> None:
             scatter_pca_pred(Xte_pca, svm_pred, "One-Class SVM Predictions",
                              save_dir=args.save_plots)
 
-
-        # AUTOENCODER
+    # Autoencoder: compress then try to reconstruct; bad recon = sus
     if not getattr(args, "skip_autoencoder", False):
         print(f"\n{'='*70}")
         print("TRAINING: Autoencoder (unsupervised neural network)")
@@ -218,7 +235,6 @@ def run(args: argparse.Namespace) -> None:
 
         from .autoencoder import autoencoder_train, autoencoder_scores
 
-        # Train the autoencoder (returns both model and history)
         ae, history = autoencoder_train(
             Xtr,
             encoding_dim=args.ae_encoding_dim,
@@ -232,36 +248,18 @@ def run(args: argparse.Namespace) -> None:
         print_eval(er_ae)
         results.append(er_ae)
 
-        # Optional plots
         if args.make_plots:
-            # PCA scatter of predictions
             scatter_pca_pred(Xte_pca, ae_pred, "Autoencoder Predictions", save_dir=args.save_plots)
+            plot_histogram(ae_scores, title="Autoencoder Reconstruction Error Distribution",
+                           xlabel="Reconstruction Error", save_dir=args.save_plots,
+                           fname_stub="autoencoder_error_hist")
 
-            # Reconstruction error histogram
-            plt.figure(figsize=(8,5))
-            plt.hist(ae_scores, bins=50, color="purple", edgecolor="black")
-            plt.title("Autoencoder Reconstruction Error Distribution", fontsize=14, fontweight="bold")
-            plt.xlabel("Reconstruction Error", fontsize=12)
-            plt.ylabel("Frequency", fontsize=12)
-            plt.grid(True, alpha=0.3, axis="y")
-            plt.tight_layout()
-            plt.savefig(os.path.join(args.save_plots, "autoencoder_error_hist.png"), bbox_inches="tight")
-            plt.close()
+            if history is not None and hasattr(history, "history") and "loss" in history.history:
+                plot_loss_curve(history.history["loss"], title="Autoencoder Training Loss",
+                                ylabel="MSE Loss", save_dir=args.save_plots,
+                                fname_stub="autoencoder_loss_curve")
 
-            # Training loss curve
-            if history is not None and "loss" in history.history:
-                plt.figure(figsize=(8,5))
-                plt.plot(history.history["loss"], color="teal", linewidth=2)
-                plt.title("Autoencoder Training Loss", fontsize=14, fontweight="bold")
-                plt.xlabel("Epoch", fontsize=12)
-                plt.ylabel("MSE Loss", fontsize=12)
-                plt.grid(True, alpha=0.3)
-                plt.tight_layout()
-                plt.savefig(os.path.join(args.save_plots, "autoencoder_loss_curve.png"), bbox_inches="tight")
-                plt.close()
-
-
-        # SUPERVISED AUTOENCODER
+    # Supervised Autoencoder: same idea but also tries to do it for fraud scores
     if not getattr(args, "skip_sae", False):
         print(f"\n{'='*70}")
         print("TRAINING: Supervised Autoencoder (reconstruction + classification)")
@@ -269,9 +267,8 @@ def run(args: argparse.Namespace) -> None:
 
         from .autoencoder import supervised_autoencoder_train, supervised_autoencoder_scores
 
-        # Optional class weights for imbalanced data
+        # chatgpt said this: rebalancing when positives are rare
         if args.sae_class_weight == "balanced":
-            # Inverse-frequency weights: sum(weights * count) normalized
             n = len(ytr)
             n1 = max(1, int(ytr.sum()))
             n0 = max(1, n - n1)
@@ -286,6 +283,7 @@ def run(args: argparse.Namespace) -> None:
             alpha=args.sae_alpha,
             beta=args.sae_beta,
             dropout=args.sae_dropout,
+            class_weight=cw,  # pass the weights through
         )
 
         print("Computing classifier probabilities on test set...")
@@ -297,34 +295,22 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_sae)
 
         if args.make_plots:
-            # PCA scatter of predictions
             scatter_pca_pred(Xte_pca, sae_pred, "Supervised AE Predictions", save_dir=args.save_plots)
 
             if sae_history is not None and hasattr(sae_history, "history"):
                 h = sae_history.history
-                # Total loss
                 if "loss" in h:
-                    plt.figure(figsize=(8,5))
-                    plt.plot(h["loss"], linewidth=2)
-                    plt.title("Supervised AE Total Loss", fontsize=14, fontweight="bold")
-                    plt.xlabel("Epoch"); plt.ylabel("Loss"); plt.grid(True, alpha=0.3)
-                    plt.tight_layout()
-                    plt.savefig(os.path.join(args.save_plots, "sae_total_loss.png"), bbox_inches="tight")
-                    plt.close()
-                # Classification AUC if present
-                # Keras may register as 'classification_auc' depending on TF version
+                    plot_loss_curve(h["loss"], title="Supervised AE Total Loss",
+                                    ylabel="Loss", save_dir=args.save_plots,
+                                    fname_stub="sae_total_loss")
                 for key in ["classification_auc", "classification_AUC", "classification_auc_1"]:
                     if key in h:
-                        plt.figure(figsize=(8,5))
-                        plt.plot(h[key], linewidth=2)
-                        plt.title("Supervised AE AUC", fontsize=14, fontweight="bold")
-                        plt.xlabel("Epoch"); plt.ylabel("AUC"); plt.grid(True, alpha=0.3)
-                        plt.tight_layout()
-                        plt.savefig(os.path.join(args.save_plots, "sae_auc.png"), bbox_inches="tight")
-                        plt.close()
+                        plot_loss_curve(h[key], title="Supervised AE AUC",
+                                        ylabel="AUC", save_dir=args.save_plots,
+                                        fname_stub="sae_auc")
                         break
 
-    # RANDOM FOREST (SUPERVISED)
+    # Random Forest: supervised baseline to compare with the unsupervised stuff
     if not args.skip_rf:
         print(f"\n{'='*70}")
         print(
@@ -350,18 +336,9 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, rf_pred, "Random Forest Predictions",
                              save_dir=args.save_plots)
+            plot_rf_shap_summary(rf_model=rf, X=Xte, save_dir=args.save_plots, sample_size=500)
 
-    explainer = shap.TreeExplainer(rf)
-    sample = Xte[:500]
-    shap_values = explainer.shap_values(sample)
-
-    rng = np.random.default_rng(42)
-    shap.summary_plot(shap_values, sample, show=False, rng=rng)
-
-    plt.savefig(os.path.join(args.save_plots, "rf_shap_summary.png"), bbox_inches="tight")
-    plt.close()
-
-    # Summary
+    # Text + table summary also in cli so it’s easy to compare runs without needing to dig thru the plots
     if results:
         print(f"\n{'='*70}")
         print("FINAL RESULTS SUMMARY - ALL MODELS")
@@ -396,15 +373,8 @@ def run(args: argparse.Namespace) -> None:
             res_df.to_csv(args.save_summary, index=False)
             print(f"Results saved to: {args.save_summary}")
 
-    plt.figure(figsize=(8,5))
-    plt.bar(res_df["Model"], res_df["F1-Score"].astype(float), color="skyblue")
-    plt.xticks(rotation=30, ha="right")
-    plt.title("Model F1-Score Comparison", fontsize=14, fontweight="bold")
-    plt.ylabel("F1-Score")
-    plt.tight_layout()
-    plt.savefig(os.path.join(args.save_plots, "model_comparison.png"))
-    print("Saved model comparison plot.")
-    plt.close()
+        # Bar chart
+        plot_model_comparison(res_df, save_dir=args.save_plots)
 
     print(f"\n{'='*70}")
     print("ANALYSIS COMPLETE")
@@ -468,7 +438,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sae_dropout", type=float, default=0.0, help="Dropout on classifier head")
     parser.add_argument("--sae_class_weight", type=str, default="balanced",
                         choices=["none", "balanced"], help="Class weighting for classifier head")
-
 
     return parser
 

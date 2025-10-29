@@ -1,8 +1,8 @@
 Model,Precision,Recall,F1-Score,TP,FP,FN,TN
-Random Forest (supervised),0.6381,0.8933,0.7444,67,38,8,3986
-Supervised Autoencoder,0.6154,0.8533,0.7151,64,40,11,3984
-Isolation Forest,0.3942,0.5467,0.4581,41,63,34,3961
-Autoencoder (unsupervised),0.3462,0.4800,0.4022,36,68,39,3956
-K-Means (K=2),0.3462,0.4800,0.4022,36,68,39,3956
-One-Class SVM,0.2596,0.3600,0.3017,27,77,48,3947
-"DBSCAN (eps=3.5, min_samples=60)",0.0487,0.9067,0.0925,68,1328,7,2696
+Random Forest (supervised),0.6699,0.8961,0.7667,69,34,8,3988
+Supervised Autoencoder,0.6505,0.8701,0.7444,67,36,10,3986
+Isolation Forest,0.4175,0.5584,0.4778,43,60,34,3962
+K-Means (K=2),0.3786,0.5065,0.4333,39,64,38,3958
+Autoencoder (unsupervised),0.3689,0.4935,0.4222,38,65,39,3957
+One-Class SVM,0.2621,0.3506,0.3000,27,76,50,3946
+"DBSCAN (eps=3.5, min_samples=60)",0.0495,0.9091,0.0939,70,1344,7,2678
