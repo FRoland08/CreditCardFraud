@@ -261,6 +261,68 @@ def run(args: argparse.Namespace) -> None:
                 plt.close()
 
 
+        # SUPERVISED AUTOENCODER
+    if not getattr(args, "skip_sae", False):
+        print(f"\n{'='*70}")
+        print("TRAINING: Supervised Autoencoder (reconstruction + classification)")
+        print(f"{'='*70}")
+
+        from .autoencoder import supervised_autoencoder_train, supervised_autoencoder_scores
+
+        # Optional class weights for imbalanced data
+        if args.sae_class_weight == "balanced":
+            # Inverse-frequency weights: sum(weights * count) normalized
+            n = len(ytr)
+            n1 = max(1, int(ytr.sum()))
+            n0 = max(1, n - n1)
+            cw = {0: n / (2.0 * n0), 1: n / (2.0 * n1)}
+        else:
+            cw = None
+
+        sae, sae_history = supervised_autoencoder_train(
+            Xtr, ytr.astype(np.float32),
+            encoding_dim=args.sae_encoding_dim,
+            epochs=args.sae_epochs,
+            alpha=args.sae_alpha,
+            beta=args.sae_beta,
+            dropout=args.sae_dropout,
+        )
+
+        print("Computing classifier probabilities on test set...")
+        sae_scores = supervised_autoencoder_scores(sae, Xte)
+        sae_pred = scores_to_binary(sae_scores, top_rate=top_rate)
+
+        er_sae = evaluate(yte, sae_pred, "Supervised Autoencoder")
+        print_eval(er_sae)
+        results.append(er_sae)
+
+        if args.make_plots:
+            # PCA scatter of predictions
+            scatter_pca_pred(Xte_pca, sae_pred, "Supervised AE Predictions", save_dir=args.save_plots)
+
+            if sae_history is not None and hasattr(sae_history, "history"):
+                h = sae_history.history
+                # Total loss
+                if "loss" in h:
+                    plt.figure(figsize=(8,5))
+                    plt.plot(h["loss"], linewidth=2)
+                    plt.title("Supervised AE Total Loss", fontsize=14, fontweight="bold")
+                    plt.xlabel("Epoch"); plt.ylabel("Loss"); plt.grid(True, alpha=0.3)
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(args.save_plots, "sae_total_loss.png"), bbox_inches="tight")
+                    plt.close()
+                # Classification AUC if present
+                # Keras may register as 'classification_auc' depending on TF version
+                for key in ["classification_auc", "classification_AUC", "classification_auc_1"]:
+                    if key in h:
+                        plt.figure(figsize=(8,5))
+                        plt.plot(h[key], linewidth=2)
+                        plt.title("Supervised AE AUC", fontsize=14, fontweight="bold")
+                        plt.xlabel("Epoch"); plt.ylabel("AUC"); plt.grid(True, alpha=0.3)
+                        plt.tight_layout()
+                        plt.savefig(os.path.join(args.save_plots, "sae_auc.png"), bbox_inches="tight")
+                        plt.close()
+                        break
 
     # RANDOM FOREST (SUPERVISED)
     if not args.skip_rf:
@@ -397,6 +459,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip_autoencoder", action="store_true", default=False, help="Skip Autoencoder model")
     parser.add_argument("--ae_epochs", type=int, default=20, help="Training epochs for Autoencoder")
     parser.add_argument("--ae_encoding_dim", type=int, default=16, help="Latent dimension for Autoencoder")
+
+    parser.add_argument("--skip_sae", action="store_true", default=False, help="Skip Supervised Autoencoder")
+    parser.add_argument("--sae_epochs", type=int, default=20, help="Training epochs for Supervised AE")
+    parser.add_argument("--sae_encoding_dim", type=int, default=16, help="Latent dimension for Supervised AE")
+    parser.add_argument("--sae_alpha", type=float, default=1.0, help="Loss weight for reconstruction")
+    parser.add_argument("--sae_beta", type=float, default=1.0, help="Loss weight for classification")
+    parser.add_argument("--sae_dropout", type=float, default=0.0, help="Dropout on classifier head")
+    parser.add_argument("--sae_class_weight", type=str, default="balanced",
+                        choices=["none", "balanced"], help="Class weighting for classifier head")
+
 
     return parser
 
