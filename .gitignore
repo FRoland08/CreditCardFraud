@@ -19,7 +19,7 @@ venv/
 env/
 
 plots/
-
+data/
 
 # --- Environment & local config ---
 .env
