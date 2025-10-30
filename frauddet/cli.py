@@ -1,6 +1,6 @@
 # frauddet/cli.py
 # Whats in this script:
-# - Load/trim/scale the dataset
+# - (down)Load/trim/scale the dataset
 # - Split by time so test data is “later” than train other wise it leaks future data back in time.
 # - Try all the models
 # - Turn scores into top-rate flags for comparison
@@ -52,6 +52,31 @@ from .plots import (
 
 def run(args: argparse.Namespace) -> None:
     seed_everything(42)
+
+    # Path to /data folder inside project root
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    data_dir = os.path.join(project_root, "data")
+    csv_path = os.path.join(data_dir, "creditcard.csv")
+
+    # Ensure data folder is there
+    if not os.path.isdir(data_dir):
+        print(f"Creating data directory at {data_dir}...")
+        os.makedirs(data_dir, exist_ok=True)
+
+    # Download dataset if missing
+    if not os.path.exists(csv_path):
+        print("Dataset not found locally.")
+        url = "https://storage.googleapis.com/download.tensorflow.org/data/creditcard.csv"
+        try:
+            df = pd.read_csv(url)
+            df.to_csv(csv_path, index=False)
+            print(f"Saved dataset to {csv_path}")
+        except Exception as e:
+            print(f"Download failed {e}")
+            return
+
+    # use the local copy
+    args.csv = csv_path
 
     print(f"\n{'='*70}")
     print("FRAUD DETECTION - UNSUPERVISED MACHINE LEARNING")
