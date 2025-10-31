@@ -47,9 +47,9 @@ from .plots import (
     plot_loss_curve,
     plot_model_comparison,
     plot_history_key,
-    # SHAP helpers (tree for RF/IF; kernel for everything else)
     plot_tree_shap_summary,
     plot_kernel_shap_summary,
+    ensure_plot_dir,
 )
 
 
@@ -80,6 +80,56 @@ def run(args: argparse.Namespace) -> None:
 
     # use the local copy
     args.csv = csv_path
+
+    # SHAP background settings
+    bg_method = "kmeans"
+    bg_k = 20
+    explain_size = 200
+    nsamples = 200
+
+    # plot subfolders
+    root_plots = args.save_plots or "plots"
+    eda_dir = ensure_plot_dir(
+        root_plots, "01_eda",
+        "Exploratory data analysis: distributions, class splits, and feature correlations."
+    )
+    embed_dir = ensure_plot_dir(
+        root_plots, "02_embeddings",
+        "Low-dimensional views (PCA / t-SNE) to eyeball separation and cluster shapes."
+    )
+    kmeans_dir = ensure_plot_dir(
+        root_plots, "03_kmeans",
+        "K-Means: elbow/silhouette, PCA scatter of predictions, and SHAP on distance-to-center."
+    )
+    dbscan_dir = ensure_plot_dir(
+        root_plots, "04_dbscan",
+        "DBSCAN: training density stats, PCA scatter of predictions, and SHAP on local density."
+    )
+    iforest_dir = ensure_plot_dir(
+        root_plots, "05_isolation_forest",
+        "Isolation Forest: PCA scatter of predictions and tree-SHAP feature attributions."
+    )
+    ocsvm_dir = ensure_plot_dir(
+        root_plots, "06_ocsvm",
+        "One-Class SVM: PCA scatter of predictions and kernel-SHAP on decision score."
+    )
+    ae_dir = ensure_plot_dir(
+        root_plots, "07_autoencoder",
+        "Unsupervised Autoencoder: PCA scatter, reconstruction-error histogram, loss curve, kernel-SHAP."
+    )
+    sae_dir = ensure_plot_dir(
+        root_plots, "08_supervised_autoencoder",
+        "Supervised Autoencoder: PCA scatter, loss/AUC curves, kernel-SHAP on classifier probability."
+    )
+    rf_dir = ensure_plot_dir(
+        root_plots, "09_random_forest",
+        "Random Forest baseline: PCA scatter of predictions and tree-SHAP feature attributions."
+    )
+    summary_dir = ensure_plot_dir(
+        root_plots, "10_summary",
+        "Overall model comparison plots and any run-level summaries."
+    )
+    kmeans_sel_dir = ensure_plot_dir(kmeans_dir, "selection", "Elbow and silhouette curves used to pick K.")
 
     print(f"\n{'='*70}")
     print("FRAUD DETECTION - UNSUPERVISED MACHINE LEARNING")
@@ -113,7 +163,7 @@ def run(args: argparse.Namespace) -> None:
         print(f"\n{'='*70}")
         print("Generating Exploratory Data Analysis plots...")
         print(f"{'='*70}")
-        plot_eda(df, save_dir=args.save_plots)
+        plot_eda(df, save_dir=eda_dir)
 
     # Time-aware split because otherwise it leaks
     print(f"\n{'='*70}")
@@ -141,10 +191,10 @@ def run(args: argparse.Namespace) -> None:
         Xtr_pca, Xte_pca, pca_model = run_pca_train_only(Xtr, Xte, n_components=2)
         var_explained = pca_model.explained_variance_ratio_
         print(f"PCA variance explained: PC1={var_explained[0]:.2%}, PC2={var_explained[1]:.2%}")
-        scatter_pca(Xtr_pca, ytr, "Train Set - True Labels (PCA)", save_dir=args.save_plots)
-        scatter_pca(Xte_pca, yte, "Test Set - True Labels (PCA)", save_dir=args.save_plots)
+        scatter_pca(Xtr_pca, ytr, "Train Set - True Labels (PCA)", save_dir=embed_dir)
+        scatter_pca(Xte_pca, yte, "Test Set - True Labels (PCA)", save_dir=embed_dir)
         Xte_tsne = TSNE(n_components=2, random_state=42).fit_transform(Xte)
-        scatter_pca(Xte_tsne, yte, "t-SNE True Labels", save_dir=args.save_plots)
+        scatter_pca(Xte_tsne, yte, "t-SNE True Labels", save_dir=embed_dir)
     else:
         Xtr_pca, Xte_pca, _ = run_pca_train_only(Xtr, Xte, n_components=2)
 
@@ -158,7 +208,7 @@ def run(args: argparse.Namespace) -> None:
             Xtr, k_min=args.kmin, k_max=args.kmax
         )
         if args.make_plots:
-            plot_elbow_silhouette(inertias, silhouettes, save_dir=args.save_plots)
+            plot_elbow_silhouette(inertias, silhouettes, save_dir=kmeans_sel_dir)
         valid_items = [(k, v) for k, v in silhouettes.items() if not np.isnan(v)]
         k_best = max(valid_items, key=lambda x: x[1])[0] if valid_items else 2
         print(f"\nOptimal K selected: {k_best} (highest silhouette score)")
@@ -196,8 +246,7 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_km)
         if args.make_plots:
             scatter_pca_pred(Xte_pca, km_pred, f"K-Means Predictions (K={k_best})",
-                             save_dir=args.save_plots)
-            # Kernel SHAP on the distance-to-center score
+                             save_dir=kmeans_dir)
             centers = km.cluster_centers_
             def km_predict_fn(X):
                 lbls = km.predict(X)
@@ -206,7 +255,12 @@ def run(args: argparse.Namespace) -> None:
                 predict_fn=km_predict_fn,
                 X_background=Xtr,
                 X_explain=Xte,
-                save_dir=args.save_plots,
+                save_dir=kmeans_dir,
+                background_method=bg_method,
+                background_k=bg_k,
+                explain_size=explain_size,
+                nsamples=nsamples,
+                l1_reg="num_features(8)",
                 fname_stub="kmeans_kernel_shap"
             )
 
@@ -231,18 +285,22 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_db)
         if args.make_plots:
             scatter_pca_pred(Xte_pca, db_pred, "DBSCAN Predictions",
-                             save_dir=args.save_plots)
-            # Kernel SHAP on density: fewer neighbors within eps => more suspicious
+                             save_dir=dbscan_dir)
             nn = NearestNeighbors(radius=args.dbscan_eps, algorithm="auto").fit(Xtr)
             def db_predict_fn(X):
                 inds = nn.radius_neighbors(X, return_distance=False)
                 cnts = np.array([len(ix) for ix in inds])
-                return -cnts.astype(float)  # higher = more anomalous
+                return -cnts.astype(float)
             plot_kernel_shap_summary(
                 predict_fn=db_predict_fn,
                 X_background=Xtr,
                 X_explain=Xte,
-                save_dir=args.save_plots,
+                save_dir=dbscan_dir,
+                background_method=bg_method,
+                background_k=bg_k,
+                explain_size=explain_size,
+                nsamples=nsamples,
+                l1_reg="num_features(8)",
                 fname_stub="dbscan_kernel_shap"
             )
 
@@ -254,16 +312,15 @@ def run(args: argparse.Namespace) -> None:
         iso = isolation_forest_train(Xtr, contamination=top_rate, n_jobs=args.n_jobs)
         print(f"Model trained with 200 trees")
         print(f"Computing anomaly scores on test set...")
-        iso_scores = -iso.decision_function(Xte)  # flip so larger = more sus
+        iso_scores = -iso.decision_function(Xte)
         iso_pred = scores_to_binary(iso_scores, top_rate=top_rate)
         er_iso = evaluate(yte, iso_pred, f"Isolation Forest")
         print_eval(er_iso)
         results.append(er_iso)
         if args.make_plots:
             scatter_pca_pred(Xte_pca, iso_pred, "Isolation Forest Predictions",
-                             save_dir=args.save_plots)
-            # Tree SHAP
-            plot_tree_shap_summary(model=iso, X=Xte, save_dir=args.save_plots, fname_stub="iforest_tree_shap")
+                             save_dir=iforest_dir)
+            plot_tree_shap_summary(model=iso, X=Xte, save_dir=iforest_dir, fname_stub="iforest_tree_shap")
 
     # One-Class SVM: learn the normal boundary; points outside are sus
     if not args.skip_ocsvm:
@@ -273,22 +330,26 @@ def run(args: argparse.Namespace) -> None:
         svm = ocsvm_train(Xtr, nu=top_rate)
         print(f"Model trained successfully")
         print(f"Computing anomaly scores on test set...")
-        svm_scores = -svm.decision_function(Xte)  # flip so larger = more sus
+        svm_scores = -svm.decision_function(Xte)
         svm_pred = scores_to_binary(svm_scores, top_rate=top_rate)
         er_svm = evaluate(yte, svm_pred, f"One-Class SVM")
         print_eval(er_svm)
         results.append(er_svm)
         if args.make_plots:
             scatter_pca_pred(Xte_pca, svm_pred, "One-Class SVM Predictions",
-                             save_dir=args.save_plots)
-            # Kernel SHAP on -decision_function
+                             save_dir=ocsvm_dir)
             def ocsvm_predict_fn(X):
                 return (-svm.decision_function(X)).astype(float)
             plot_kernel_shap_summary(
                 predict_fn=ocsvm_predict_fn,
                 X_background=Xtr,
                 X_explain=Xte,
-                save_dir=args.save_plots,
+                save_dir=ocsvm_dir,
+                background_method=bg_method,
+                background_k=bg_k,
+                explain_size=explain_size,
+                nsamples=nsamples,
+                l1_reg="num_features(8)",
                 fname_stub="ocsvm_kernel_shap"
             )
 
@@ -314,17 +375,16 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_ae)
 
         if args.make_plots:
-            scatter_pca_pred(Xte_pca, ae_pred, "Autoencoder Predictions", save_dir=args.save_plots)
+            scatter_pca_pred(Xte_pca, ae_pred, "Autoencoder Predictions", save_dir=ae_dir)
             plot_histogram(ae_scores, title="Autoencoder Reconstruction Error Distribution",
-                           xlabel="Reconstruction Error", save_dir=args.save_plots,
+                           xlabel="Reconstruction Error", save_dir=ae_dir,
                            fname_stub="autoencoder_error_hist")
 
             if history is not None and hasattr(history, "history") and "loss" in history.history:
                 plot_loss_curve(history.history["loss"], title="Autoencoder Training Loss",
-                                ylabel="MSE Loss", save_dir=args.save_plots,
+                                ylabel="MSE Loss", save_dir=ae_dir,
                                 fname_stub="autoencoder_loss_curve")
 
-            # Kernel SHAP on reconstruction error
             def ae_predict_fn(X):
                 recon = ae.predict(X, verbose=0)
                 return np.mean(np.square(X - recon), axis=1).astype(float)
@@ -332,7 +392,12 @@ def run(args: argparse.Namespace) -> None:
                 predict_fn=ae_predict_fn,
                 X_background=Xtr,
                 X_explain=Xte,
-                save_dir=args.save_plots,
+                save_dir=ae_dir,
+                background_method=bg_method,
+                background_k=bg_k,
+                explain_size=explain_size,
+                nsamples=nsamples,
+                l1_reg="num_features(8)",
                 fname_stub="autoencoder_kernel_shap"
             )
 
@@ -372,22 +437,21 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_sae)
 
         if args.make_plots:
-            scatter_pca_pred(Xte_pca, sae_pred, "Supervised AE Predictions", save_dir=args.save_plots)
+            scatter_pca_pred(Xte_pca, sae_pred, "Supervised AE Predictions", save_dir=sae_dir)
 
             if sae_history is not None and hasattr(sae_history, "history"):
                 h = sae_history.history
                 if "loss" in h:
                     plot_loss_curve(h["loss"], title="Supervised AE Total Loss",
-                                    ylabel="Loss", save_dir=args.save_plots,
+                                    ylabel="Loss", save_dir=sae_dir,
                                     fname_stub="sae_total_loss")
                 for key in ["classification_auc", "classification_AUC", "classification_auc_1"]:
                     if key in h:
                         plot_loss_curve(h[key], title="Supervised AE AUC",
-                                        ylabel="AUC", save_dir=args.save_plots,
+                                        ylabel="AUC", save_dir=sae_dir,
                                         fname_stub="sae_auc")
                         break
 
-            # Kernel SHAP on classifier probability
             def sae_predict_fn(X):
                 _, proba = sae.predict(X, verbose=0)
                 return np.squeeze(proba, axis=-1).astype(float)
@@ -395,7 +459,12 @@ def run(args: argparse.Namespace) -> None:
                 predict_fn=sae_predict_fn,
                 X_background=Xtr,
                 X_explain=Xte,
-                save_dir=args.save_plots,
+                save_dir=sae_dir,
+                background_method=bg_method,
+                background_k=bg_k,
+                explain_size=explain_size,
+                nsamples=nsamples,
+                l1_reg="num_features(8)",
                 fname_stub="sae_kernel_shap"
             )
 
@@ -424,9 +493,8 @@ def run(args: argparse.Namespace) -> None:
         results.append(er_rf)
         if args.make_plots:
             scatter_pca_pred(Xte_pca, rf_pred, "Random Forest Predictions",
-                             save_dir=args.save_plots)
-            # Tree SHAP
-            plot_tree_shap_summary(model=rf, X=Xte, save_dir=args.save_plots, fname_stub="rf_tree_shap")
+                             save_dir=rf_dir)
+            plot_tree_shap_summary(model=rf, X=Xte, save_dir=rf_dir, fname_stub="rf_tree_shap")
 
     # Text + table summary also in cli so it’s easy to compare runs without needing to dig thru the plots
     if results:
@@ -464,7 +532,7 @@ def run(args: argparse.Namespace) -> None:
             print(f"Results saved to: {args.save_summary}")
 
         # Bar chart
-        plot_model_comparison(res_df, save_dir=args.save_plots)
+        plot_model_comparison(res_df, save_dir=summary_dir)
 
     print(f"\n{'='*70}")
     print("ANALYSIS COMPLETE")

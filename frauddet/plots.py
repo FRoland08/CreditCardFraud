@@ -1,15 +1,30 @@
 # frauddet/plots.py
+# What this file is for:
 # - Quick visuals
 # - Save everything with timestamped filenames so no overwrite
 # - Central place for ALL plotting
 
 import os
 import time
-from typing import Dict, Optional, Iterable
+from typing import Dict, Optional, Iterable, Callable
 
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+
+
+def ensure_plot_dir(root: str, subdir: str, description: str = "") -> str:
+    # Make a subfolder under root and drop a README.txt the first time
+    if not root:
+        root = "."
+    path = os.path.join(root, subdir)
+    os.makedirs(path, exist_ok=True)
+    if description:
+        readme = os.path.join(path, "README.txt")
+        if not os.path.exists(readme):
+            with open(readme, "w", encoding="utf-8") as f:
+                f.write(description.strip() + "\n")
+    return path
 
 
 def _save_plot(save_dir: str, fname_stub: str) -> None:
@@ -165,46 +180,106 @@ def plot_eda(df: pd.DataFrame, save_dir: str = "") -> None:
     _save_plot(save_dir, "heatmap_correlation")
 
 
-# ───────── model-specific and generic helpers ─────────
-def plot_rf_shap_summary(
-    rf_model,
-    X: np.ndarray,
-    save_dir: str = "",
-    sample_size: int = 500,
-    random_state: int = 42,
-) -> None:
-    # Quick feature-importance picture for forests using SHAP.
-    # Samples a slice because unreadable otherwise when using a lot of data
+# ───────── SHAP helpers (tree + kernel) ─────────
+def _lazy_import_shap():
     try:
-        import shap  # lazy import :P
+        import shap
         import warnings
         warnings.filterwarnings("ignore", category=FutureWarning, module="shap")
+        return shap
     except Exception as e:
         print(f"SHAP not available: {e}")
-        return
+        return None
 
-    n = len(X)
-    if n == 0:
-        print("SHAP skipped: empty input.")
+def plot_tree_shap_summary(
+    model,
+    X: np.ndarray,
+    save_dir: str = "",
+    sample_size: int = 200,
+    feature_perturbation: str = "tree_path_dependent",
+    model_output: str = "raw",
+    random_state: int = 42,
+    fname_stub: str = "tree_shap_summary",
+) -> None:
+    shap = _lazy_import_shap()
+    if shap is None or len(X) == 0:
+        print("Tree SHAP skipped: unavailable lib or empty input.")
         return
 
     rng = np.random.default_rng(random_state)
-    idx = rng.choice(n, size=min(sample_size, n), replace=False)
+    idx = rng.choice(len(X), size=min(sample_size, len(X)), replace=False)
     sample = X[idx]
 
-    explainer = shap.TreeExplainer(rf_model)
-    shap_values = explainer.shap_values(sample)
-
-    # Binary classification can return a list use class-1 if it does
     try:
-        sv = shap_values[1] if isinstance(shap_values, (list, tuple)) else shap_values
-    except Exception:
-        sv = shap_values
+        explainer = shap.TreeExplainer(
+            model,
+            feature_perturbation=feature_perturbation,
+            model_output=model_output,
+        )
+        shap_values = explainer.shap_values(sample)
+    except Exception as e:
+        print(f"Tree SHAP failed: {e}")
+        return
 
+    sv = shap_values[1] if isinstance(shap_values, (list, tuple)) and len(shap_values) > 1 else shap_values
     shap.summary_plot(sv, sample, show=False)
-    _save_plot(save_dir, "rf_shap_summary")
+    _save_plot(save_dir, fname_stub)
 
 
+def plot_kernel_shap_summary(
+    predict_fn,
+    X_background: np.ndarray,
+    X_explain: np.ndarray,
+    save_dir: str = "",
+    background_method: str = "kmeans",
+    background_k: int = 20,              
+    explain_size: int = 200,             
+    nsamples: int = 200,                 
+    l1_reg: str | int | float = "num_features(8)",
+    random_state: int = 42,
+    fname_stub: str = "kernel_shap_summary",
+    **kwargs,
+) -> None:
+    shap = _lazy_import_shap()
+    if shap is None or len(X_background) == 0 or len(X_explain) == 0:
+        print("Kernel SHAP skipped: unavailable lib or empty input.")
+        return
+
+    # Summarized background
+    try:
+        if background_method == "kmeans":
+            bg = shap.kmeans(X_background, background_k)
+        elif background_method == "sample":
+            bg = shap.sample(X_background, background_k, random_state=random_state)
+        else:
+            rng = np.random.default_rng(random_state)
+            idx = rng.choice(len(X_background), size=min(background_k, len(X_background)), replace=False)
+            bg = X_background[idx]
+    except Exception as e:
+        print(f"Background summarization failed; fallback sample: {e}")
+        rng = np.random.default_rng(random_state)
+        idx = rng.choice(len(X_background), size=min(background_k, len(X_background)), replace=False)
+        bg = X_background[idx]
+
+    # Cap explain set
+    rng = np.random.default_rng(random_state)
+    ex_idx = rng.choice(len(X_explain), size=min(explain_size, len(X_explain)), replace=False)
+    ex = X_explain[ex_idx]
+
+    try:
+        explainer = shap.KernelExplainer(predict_fn, bg)
+        shap_values = explainer.shap_values(ex, nsamples=nsamples, l1_reg=l1_reg)
+    except Exception as e:
+        print(f"Kernel SHAP failed: {e}")
+        return
+
+    sv = shap_values[1] if isinstance(shap_values, (list, tuple)) and len(shap_values) > 1 else shap_values
+    shap.summary_plot(sv, ex, show=False)
+    _save_plot(save_dir, fname_stub)
+
+
+
+# ───────── Misc helpers (hist, curves, comparisons) ─────────
 def plot_histogram(
     values: np.ndarray,
     title: str,
