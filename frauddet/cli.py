@@ -13,6 +13,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import warnings
 from sklearn.manifold import TSNE
+from sklearn.neighbors import NearestNeighbors
 
 warnings.filterwarnings("ignore", category=FutureWarning, module="shap")
 
@@ -42,11 +43,13 @@ from .plots import (
     scatter_pca,
     scatter_pca_pred,
     plot_elbow_silhouette,
-    plot_rf_shap_summary,
     plot_histogram,
     plot_loss_curve,
     plot_model_comparison,
     plot_history_key,
+    # SHAP helpers (tree for RF/IF; kernel for everything else)
+    plot_tree_shap_summary,
+    plot_kernel_shap_summary,
 )
 
 
@@ -194,6 +197,18 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, km_pred, f"K-Means Predictions (K={k_best})",
                              save_dir=args.save_plots)
+            # Kernel SHAP on the distance-to-center score
+            centers = km.cluster_centers_
+            def km_predict_fn(X):
+                lbls = km.predict(X)
+                return np.linalg.norm(X - centers[lbls], axis=1)
+            plot_kernel_shap_summary(
+                predict_fn=km_predict_fn,
+                X_background=Xtr,
+                X_explain=Xte,
+                save_dir=args.save_plots,
+                fname_stub="kmeans_kernel_shap"
+            )
 
     # DBSCAN: label dense regions as clusters, mark outliers as sus
     if not args.skip_dbscan:
@@ -217,6 +232,19 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, db_pred, "DBSCAN Predictions",
                              save_dir=args.save_plots)
+            # Kernel SHAP on density: fewer neighbors within eps => more suspicious
+            nn = NearestNeighbors(radius=args.dbscan_eps, algorithm="auto").fit(Xtr)
+            def db_predict_fn(X):
+                inds = nn.radius_neighbors(X, return_distance=False)
+                cnts = np.array([len(ix) for ix in inds])
+                return -cnts.astype(float)  # higher = more anomalous
+            plot_kernel_shap_summary(
+                predict_fn=db_predict_fn,
+                X_background=Xtr,
+                X_explain=Xte,
+                save_dir=args.save_plots,
+                fname_stub="dbscan_kernel_shap"
+            )
 
     # Isolation Forest: isolates anomalies using random splits
     if not args.skip_iforest:
@@ -234,6 +262,8 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, iso_pred, "Isolation Forest Predictions",
                              save_dir=args.save_plots)
+            # Tree SHAP
+            plot_tree_shap_summary(model=iso, X=Xte, save_dir=args.save_plots, fname_stub="iforest_tree_shap")
 
     # One-Class SVM: learn the normal boundary; points outside are sus
     if not args.skip_ocsvm:
@@ -251,6 +281,16 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, svm_pred, "One-Class SVM Predictions",
                              save_dir=args.save_plots)
+            # Kernel SHAP on -decision_function
+            def ocsvm_predict_fn(X):
+                return (-svm.decision_function(X)).astype(float)
+            plot_kernel_shap_summary(
+                predict_fn=ocsvm_predict_fn,
+                X_background=Xtr,
+                X_explain=Xte,
+                save_dir=args.save_plots,
+                fname_stub="ocsvm_kernel_shap"
+            )
 
     # Autoencoder: compress then try to reconstruct; bad recon = sus
     if not getattr(args, "skip_autoencoder", False):
@@ -283,6 +323,18 @@ def run(args: argparse.Namespace) -> None:
                 plot_loss_curve(history.history["loss"], title="Autoencoder Training Loss",
                                 ylabel="MSE Loss", save_dir=args.save_plots,
                                 fname_stub="autoencoder_loss_curve")
+
+            # Kernel SHAP on reconstruction error
+            def ae_predict_fn(X):
+                recon = ae.predict(X, verbose=0)
+                return np.mean(np.square(X - recon), axis=1).astype(float)
+            plot_kernel_shap_summary(
+                predict_fn=ae_predict_fn,
+                X_background=Xtr,
+                X_explain=Xte,
+                save_dir=args.save_plots,
+                fname_stub="autoencoder_kernel_shap"
+            )
 
     # Supervised Autoencoder: same idea but also tries to do it for fraud scores
     if not getattr(args, "skip_sae", False):
@@ -335,6 +387,18 @@ def run(args: argparse.Namespace) -> None:
                                         fname_stub="sae_auc")
                         break
 
+            # Kernel SHAP on classifier probability
+            def sae_predict_fn(X):
+                _, proba = sae.predict(X, verbose=0)
+                return np.squeeze(proba, axis=-1).astype(float)
+            plot_kernel_shap_summary(
+                predict_fn=sae_predict_fn,
+                X_background=Xtr,
+                X_explain=Xte,
+                save_dir=args.save_plots,
+                fname_stub="sae_kernel_shap"
+            )
+
     # Random Forest: supervised baseline to compare with the unsupervised stuff
     if not args.skip_rf:
         print(f"\n{'='*70}")
@@ -361,7 +425,8 @@ def run(args: argparse.Namespace) -> None:
         if args.make_plots:
             scatter_pca_pred(Xte_pca, rf_pred, "Random Forest Predictions",
                              save_dir=args.save_plots)
-            plot_rf_shap_summary(rf_model=rf, X=Xte, save_dir=args.save_plots, sample_size=500)
+            # Tree SHAP
+            plot_tree_shap_summary(model=rf, X=Xte, save_dir=args.save_plots, fname_stub="rf_tree_shap")
 
     # Text + table summary also in cli so it’s easy to compare runs without needing to dig thru the plots
     if results:
