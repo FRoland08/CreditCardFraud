@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 
 
 def ensure_plot_dir(root: str, subdir: str, description: str = "") -> str:
-    # Make a subfolder under root and drop a README.txt the first time
+    # Make a subfolder under root and drop a readme.txt the first time
     if not root:
         root = "."
     path = os.path.join(root, subdir)
